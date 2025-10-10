@@ -47,7 +47,18 @@ app.get('/api/routes/:routeId/stops', async (req, res) => {
     res.status(500).json({ error: 'Internal Server Error' });
   }
 });
+// tsrtc-backend/index.js
 
+// --- NEW ENDPOINT TO GET ALL AVAILABLE ROUTES ---
+app.get('/api/routes', async (req, res) => {
+  try {
+    const { rows } = await pool.query('SELECT route_id, route_name FROM Routes ORDER BY route_id');
+    res.json(rows);
+  } catch (err) {
+    console.error('Error fetching routes', err.stack);
+    res.status(500).json({ error: 'Internal Server Error' });
+  }
+});
 // POST to create a new payment order with DYNAMIC FARE CALCULATION
 app.post('/api/orders', async (req, res) => {
     try {
