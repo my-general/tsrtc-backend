@@ -8,41 +8,44 @@ const crypto = require('crypto');
 const app = express();
 const PORT = process.env.PORT || 3001;
 
-// NEON DB SPECIFIC CONFIGURATION
+// NEON DB CONFIGURATION - USING CONNECTION STRING
+console.log('🔧 Initializing Neon DB connection...');
+
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: {
     rejectUnauthorized: false
   },
-  // Neon-specific settings
-  max: 20, // Maximum number of clients in the pool
+  max: 10,
   idleTimeoutMillis: 30000,
   connectionTimeoutMillis: 10000,
-  maxUses: 7500, // Close a connection after 7500 uses
 });
 
-// Test database connection on startup
+// Database connection events
 pool.on('connect', () => {
-  console.log('✅ Database connected successfully to Neon');
+  console.log('✅ New client connected to Neon DB');
 });
 
 pool.on('error', (err) => {
-  console.error('❌ Database connection error:', err);
+  console.error('❌ Database pool error:', err);
 });
 
-// Verify connection on startup
-async function testConnection() {
+// Test connection on startup
+async function initializeDatabase() {
   try {
     const client = await pool.connect();
-    const result = await client.query('SELECT NOW() as current_time');
-    console.log('🚀 Neon DB Connection Test:', result.rows[0].current_time);
+    const result = await client.query('SELECT NOW() as time, current_database() as db');
+    console.log('🚀 Successfully connected to Neon DB:');
+    console.log('   Database:', result.rows[0].db);
+    console.log('   Time:', result.rows[0].time);
     client.release();
   } catch (err) {
-    console.error('❌ Failed to connect to Neon DB:', err.message);
+    console.error('💥 Failed to connect to Neon DB:', err.message);
+    console.log('💡 Check your DATABASE_URL in Render environment variables');
   }
 }
 
-testConnection();
+initializeDatabase();
 
 const razorpay = new Razorpay({
   key_id: process.env.RAZORPAY_KEY_ID,
@@ -52,21 +55,40 @@ const razorpay = new Razorpay({
 app.use(express.json());
 app.use(cors());
 
-// Debug endpoint to test DB connection
+// ========== API ROUTES ========== //
+
+// Health check
+app.get('/health', async (req, res) => {
+  try {
+    await pool.query('SELECT 1');
+    res.json({ 
+      status: 'OK', 
+      database: 'Connected to Neon DB',
+      timestamp: new Date().toISOString()
+    });
+  } catch (err) {
+    res.status(500).json({ 
+      status: 'Error', 
+      database: 'Disconnected',
+      error: err.message 
+    });
+  }
+});
+
+// Debug endpoint
 app.get('/api/debug/db', async (req, res) => {
   try {
-    const result = await pool.query('SELECT NOW() as current_time, version() as version');
+    const result = await pool.query('SELECT NOW() as time, version() as version');
     res.json({
       status: 'success',
-      database: 'Neon DB connected',
-      current_time: result.rows[0].current_time,
+      database: 'Neon DB Connected',
+      connection: 'Pooled via Connection Pooler',
+      time: result.rows[0].time,
       version: result.rows[0].version
     });
   } catch (err) {
-    console.error('Neon DB error:', err);
     res.status(500).json({
       status: 'error',
-      database: 'Neon DB disconnected',
       error: err.message
     });
   }
@@ -75,17 +97,20 @@ app.get('/api/debug/db', async (req, res) => {
 // GET all routes
 app.get('/api/routes', async (req, res) => {
   try {
-    console.log('📡 Fetching routes from Neon DB...');
+    console.log('📡 Fetching routes...');
     const { rows } = await pool.query('SELECT route_id, route_name FROM Routes ORDER BY route_id');
     console.log(`✅ Found ${rows.length} routes`);
     res.json(rows);
   } catch (err) {
-    console.error('❌ Error fetching routes:', err.stack);
-    res.status(500).json({ error: 'Internal Server Error' });
+    console.error('❌ Error fetching routes:', err.message);
+    res.status(500).json({ 
+      error: 'Failed to fetch routes',
+      details: err.message 
+    });
   }
 });
 
-// GET all stops for a specific route
+// GET stops for a route
 app.get('/api/routes/:routeId/stops', async (req, res) => {
   const { routeId } = req.params;
   try {
@@ -98,33 +123,27 @@ app.get('/api/routes/:routeId/stops', async (req, res) => {
       ORDER BY rs.stop_sequence;
     `;
     const { rows } = await pool.query(query, [routeId]);
+    
     if (rows.length === 0) {
-      console.log(`❌ No stops found for route ${routeId}`);
       return res.status(404).json({ error: 'Route not found or has no stops.' });
     }
+    
     console.log(`✅ Found ${rows.length} stops for route ${routeId}`);
     res.json(rows);
   } catch (err) {
-    console.error('❌ Error fetching stops:', err.stack);
+    console.error('❌ Error fetching stops:', err.message);
     res.status(500).json({ error: 'Internal Server Error' });
   }
 });
 
-// GET fare between two stops
+// GET fare calculation
 app.get('/api/routes/:routeId/fare', async (req, res) => {
   const { routeId } = req.params;
   const { fromStop, toStop } = req.query;
 
   try {
-    console.log(`💰 Calculating fare for ${routeId}: ${fromStop} → ${toStop}`);
+    console.log(`💰 Calculating fare: ${routeId} (${fromStop} → ${toStop})`);
     
-    // First verify route exists
-    const routeCheck = await pool.query('SELECT route_id FROM Routes WHERE route_id = $1', [routeId]);
-    if (routeCheck.rows.length === 0) {
-      return res.status(404).json({ error: 'Route not found' });
-    }
-
-    // Get fare using database function
     const fareQuery = `SELECT calculate_fare($1, $2, $3) as fare_amount`;
     const fareResult = await pool.query(fareQuery, [routeId, fromStop, toStop]);
     
@@ -143,35 +162,77 @@ app.get('/api/routes/:routeId/fare', async (req, res) => {
     });
 
   } catch (err) {
-    console.error('❌ Error calculating fare:', err.stack);
+    console.error('❌ Error calculating fare:', err.message);
     res.status(500).json({ error: 'Internal Server Error' });
   }
 });
 
-// Health check endpoint
-app.get('/health', async (req, res) => {
+// Create order
+app.post('/api/orders', async (req, res) => {
   try {
-    await pool.query('SELECT 1');
-    res.json({ 
-      status: 'OK', 
-      database: 'Neon DB Connected',
-      timestamp: new Date().toISOString(),
-      environment: process.env.NODE_ENV || 'development'
+    const { routeId, fromStopName, toStopName, passengerName = 'Passenger' } = req.body;
+
+    if (!routeId || !fromStopName || !toStopName) {
+      return res.status(400).json({ error: 'Missing required fields' });
+    }
+
+    // Calculate fare
+    const fareQuery = `SELECT calculate_fare($1, $2, $3) as fare_amount`;
+    const fareResult = await pool.query(fareQuery, [routeId, fromStopName, toStopName]);
+    
+    if (!fareResult.rows[0].fare_amount) {
+      return res.status(404).json({ error: 'Could not calculate fare' });
+    }
+
+    const fareAmount = parseFloat(fareResult.rows[0].fare_amount);
+
+    // Create Razorpay order
+    const options = {
+      amount: Math.round(fareAmount * 100),
+      currency: "INR",
+      receipt: `receipt_${routeId}_${Date.now()}`
+    };
+
+    const order = await razorpay.orders.create(options);
+    
+    res.json({
+      ...order,
+      fare_details: {
+        route_id: routeId,
+        from_stop: fromStopName,
+        to_stop: toStopName,
+        fare_amount: fareAmount,
+        passenger_name: passengerName
+      }
     });
+
   } catch (err) {
-    res.status(500).json({ 
-      status: 'Error', 
-      database: 'Neon DB Disconnected',
-      error: err.message 
-    });
+    console.error('Error creating order:', err);
+    res.status(500).json({ error: 'Internal Server Error' });
   }
 });
 
+// Root endpoint
 app.get('/', (req, res) => {
-  res.send('✅ TSRTC Backend is running with Neon DB.');
+  res.send(`
+    <html>
+      <head><title>TSRTC Backend</title></head>
+      <body>
+        <h1>✅ TSRTC Backend is Running</h1>
+        <p>Connected to Neon DB with Connection Pooler</p>
+        <h3>Test Endpoints:</h3>
+        <ul>
+          <li><a href="/health">Health Check</a></li>
+          <li><a href="/api/debug/db">DB Connection Test</a></li>
+          <li><a href="/api/routes">All Routes</a></li>
+          <li><a href="/api/routes/47L/stops">Stops for Route 47L</a></li>
+        </ul>
+      </body>
+    </html>
+  `);
 });
 
 app.listen(PORT, () => {
-  console.log(`🚀 Server running on http://localhost:${PORT}`);
-  console.log(`📊 Using Neon DB: ${process.env.DB_HOST}`);
+  console.log(`🚀 Server running on port ${PORT}`);
+  console.log(`📊 Using Neon DB with connection pooler`);
 });
